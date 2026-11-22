@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=照片拼版打印工具
+GenericName=照片拼版冲印排版
+Comment=将照片按4R/5R/6R等规格拼版到A4/A3，支持CMYK色彩转换导出PDF
+# 双击本文件即可启动（需与 photo_nest.py 在同一目录）
+Exec=sh -c "cd \"$(dirname \"%k\")\" && ./启动.sh"
+Icon=image-x-generic
+Terminal=false
+Categories=Graphics;Utility;
+StartupNotify=true
