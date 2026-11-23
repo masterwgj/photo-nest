@@ -19,7 +19,7 @@
 
 ## 软件截图
 
-![图形界面](docs/gui-screenshot.png)
+
 
 拼版效果（PDF 渲染图，更多见 [examples/](examples/)）：
 
