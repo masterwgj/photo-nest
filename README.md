@@ -14,7 +14,8 @@
 | 裁剪方式 | 充满裁剪（照片铺满规格，居中裁掉多余）/ 留白适配（完整显示照片，白边补齐） |
 | 裁切辅助 | 页边距、照片间距、出血（0~6mm）、裁切角标 / 边框线（PDF 矢量线，避让相邻照片） |
 | 色彩管理 | 保持 sRGB（家用打印机推荐）；或按 ICC 配置文件转 CMYK（相对比色 / 感性 / 饱和度意图 + 黑点补偿） |
-| 输出 | 标准 PDF（300/600 DPI，RGB 或 DeviceCMYK），CMYK 时自动嵌入 ICC 输出意图（OutputIntent） |
+| 输出 | 标准 PDF（72–1200 DPI，RGB 或 DeviceCMYK），CMYK 时自动嵌入 ICC 输出意图（OutputIntent） |
+| 直接打印 | Windows 下按当前排版直接打印：纸盘、纸张类型、双面、黑白、300–1200 DPI（无需先导出 PDF） |
 | 批量 | 命令行模式、自检模式（`--selftest`） |
 
 ## 软件截图
@@ -55,7 +56,9 @@ python3 photo_nest.py          # 或双击 启动.sh
    * **保持 sRGB** —— 家用打印机直接打印选这个，由打印机驱动管理色彩，通常效果最好；
    * **转换为 CMYK** —— 交付冲印店 / 印刷厂选这个，配置文件默认
      `ISOcoated_v2_300_eci`（国内印刷行业最常用的铜版纸标准）；
-5. 点 **刷新预览** 检查每页排布（◀ ▶ 翻页），再点 **导出 PDF**。
+5. 点 **刷新预览** 检查每页排布（◀ ▶ 翻页），再点 **导出 PDF**；
+   Windows 下也可点 **打印…**，在打印设置页选择打印机、纸盘、纸张类型、
+   双面/颜色与分辨率（最高 1200 DPI）直接打印。
 
 ### 命令行（批量）
 
@@ -66,6 +69,10 @@ python3 photo_nest.py --cli 照片目录 --out 拼版.pdf --size 4R --paper A3 -
 # 混合满排 + CMYK + 出血 2mm + 边框裁切线
 python3 photo_nest.py --cli 照片目录 --out 拼版.pdf --layout mixed --color cmyk \
         --bleed 2 --marks frame --profile profiles/ISOcoated_v2_300_eci.icc
+
+# Windows 直接打印（A4、1200 DPI、进纸匣2、光面纸；也可省略 --printer 用默认打印机）
+python3 photo_nest.py --cli 照片目录 --size 4R --print --print-dpi 1200 \
+        --tray 进纸匣2 --media 光面纸
 ```
 
 ### 自检
@@ -110,5 +117,7 @@ photo-nest/
 ## 已知限制
 
 * 不支持 HEIC（iPhone 原图）：请先转为 JPG，或用“文件管理器”导出；
-* 600 DPI 大批量导出耗时较长、占用内存较多，属正常现象；
+* 1200 DPI 大批量导出耗时较长、占用内存较多，属正常现象；
 * 仅输出 PDF；如需 TIFF 请联系打印服务商确认。
+* 直接打印仅支持 Windows；1200 DPI 为渲染分辨率，实际出纸分辨率取决于打印机
+  与驱动（打印结果会显示驱动实际 DPI）；A3+ 自定义纸张需驱动支持。

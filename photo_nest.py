@@ -14,7 +14,8 @@
   * 出血、页边距、照片间距、裁切角标/边框线，方便裁切
   * 色彩管理：基于 ICC 色彩配置文件的 CMYK 转换（ISO Coated v2 /
     PSO Coated v3 / JapanColor 等），支持渲染意图与黑点补偿
-  * 导出标准 PDF（RGB 或 DeviceCMYK），300/600 DPI
+  * 导出标准 PDF（RGB 或 DeviceCMYK），72–1200 DPI
+  * Windows 直接打印：纸盘 / 纸张类型 / 双面 / 黑白，最高 1200 DPI
 
 用法：
   python3 photo_nest.py            # 启动图形界面
@@ -41,11 +42,21 @@ from datetime import datetime
 
 from PIL import Image, ImageCms, ImageDraw, ImageOps
 
+# Windows 控制台默认 GBK：无法编码的字符（如 ⚠）用 ? 代替，避免打印警告时崩溃
+for _stream in (sys.stdout, sys.stderr):
+    if _stream is not None:
+        try:
+            _stream.reconfigure(errors="replace")
+        except Exception:
+            pass
+
 # ----------------------------------------------------------------------------
 # 常量定义
 # ----------------------------------------------------------------------------
 
 APP_TITLE = "照片拼版打印工具 PhotoNest"
+UI_FONT = (("Microsoft YaHei UI", 12) if sys.platform == "win32"
+           else ("sans", 12))
 CONFIG_PATH = os.path.expanduser("~/.config/photonest.json")
 
 # 色彩管理：LittleCMS 的“黑点补偿”标志位（Pillow 7 无 Flags 枚举，直接传数值）
@@ -103,12 +114,35 @@ CMYK_HINTS = ("cmyk", "coated", "uncoated", "pso", "swop", "gracol",
               "japan", "xcmky", "web", "newspaper", "iso")
 
 
+def _bundle_dir():
+    """程序资源目录（兼容 PyInstaller 单文件打包）"""
+    if getattr(sys, "frozen", False):
+        return getattr(sys, "_MEIPASS",
+                       os.path.dirname(os.path.abspath(sys.executable)))
+    return os.path.dirname(os.path.abspath(__file__))
+
+
+def open_path(path):
+    """用系统默认程序打开文件（Windows / macOS / Linux）"""
+    try:
+        if sys.platform == "win32":
+            os.startfile(path)  # noqa: 仅 Windows 提供
+        elif sys.platform == "darwin":
+            subprocess.Popen(["open", path])
+        else:
+            subprocess.Popen(["xdg-open", path])
+    except Exception:
+        pass
+
+
 def find_icc_profiles():
     """搜索系统与软件目录下的 CMYK 输出配置文件，按推荐程度排序。
     返回 [(显示名, 路径)]"""
     roots = []
-    here = os.path.dirname(os.path.abspath(__file__))
-    roots.append(os.path.join(here, "profiles"))
+    roots.append(os.path.join(_bundle_dir(), "profiles"))
+    if sys.platform == "win32":
+        roots.append(os.path.join(os.environ.get("WINDIR", r"C:\Windows"),
+                                  "System32", "spool", "drivers", "color"))
     for root in ("/usr/share/color/icc", "/usr/local/share/color/icc",
                  os.path.expanduser("~/.local/share/color/icc"),
                  os.path.expanduser("~/.color/icc")):
@@ -560,19 +594,20 @@ def render_page(page, paper_w, paper_h, dpi, fit_mode,
     if cmyk_transform is not None:
         canvas = ImageCms.applyTransform(canvas, cmyk_transform)
 
-    # 预览模式下把标记线画进位图（导出 PDF 时用矢量线，不走这里）
+    # 预览/打印时把标记线画进位图（导出 PDF 时用矢量线，不走这里）
+    mark_px = max(1, int(round(dpi / 300.0)))
     if marks_mode == "corner":
         draw = ImageDraw.Draw(canvas)
         for (sx1, sy1, sx2, sy2) in mark_segments(page, paper_w, paper_h):
             draw.line([mm_to_px(sx1, dpi), mm_to_px(sy1, dpi),
                        mm_to_px(sx2, dpi), mm_to_px(sy2, dpi)],
-                      fill=(120, 120, 120), width=1)
+                      fill=(120, 120, 120), width=mark_px)
     elif marks_mode == "frame":
         draw = ImageDraw.Draw(canvas)
         for (x, y, w, h) in frame_rects(page):
             draw.rectangle([mm_to_px(x, dpi), mm_to_px(y, dpi),
                             mm_to_px(x + w, dpi), mm_to_px(y + h, dpi)],
-                           outline=(120, 120, 120), width=1)
+                           outline=(120, 120, 120), width=mark_px)
     return canvas
 
 
@@ -714,8 +749,8 @@ def build_transform(profile_path, intent=1, bpc=True):
                                    renderingIntent=intent, flags=flags)
 
 
-def run_export(items, opts, progress_cb=None):
-    """执行导出，返回 (输出路径, 统计信息)。线程安全（不碰任何 GUI）。"""
+def prepare_layout(items, opts, progress_cb=None):
+    """识别规格并排版。返回 (layout_items, pages, paper_w, paper_h, paper, warnings)"""
     warnings = []
     paper = PAPER_BY_ID[opts["paper"]]
     if opts["orientation"] == "landscape":
@@ -754,6 +789,14 @@ def run_export(items, opts, progress_cb=None):
             else:
                 continue
             break
+
+    return layout_items, pages, paper_w, paper_h, paper, warnings
+
+
+def run_export(items, opts, progress_cb=None):
+    """执行导出，返回 (输出路径, 统计信息)。线程安全（不碰任何 GUI）。"""
+    (layout_items, pages, paper_w, paper_h,
+     paper, warnings) = prepare_layout(items, opts, progress_cb)
 
     cmyk_xform = None
     profile_name = ""
@@ -808,6 +851,469 @@ def run_export(items, opts, progress_cb=None):
         "placements": sum(len(p) for p in pages),
     }
     return out_path, stats
+
+
+# ----------------------------------------------------------------------------
+# Windows 直接打印（GDI，支持 150–1200 DPI）
+# ----------------------------------------------------------------------------
+
+_WIN32_API = {}
+_PRINTER_OPTIONS = {}
+
+
+def _aligned_print_dpi(paper_w_mm, dpi):
+    """把渲染宽度对齐到 4 像素，24 位 DIB 行宽无需再补白。"""
+    w = max(1, mm_to_px(paper_w_mm, dpi))
+    aligned = (w + 3) // 4 * 4
+    return dpi * aligned / float(w)
+
+
+def _win32_api():
+    """惰性构建 Windows 打印 API 与结构体。"""
+    if _WIN32_API:
+        return _WIN32_API
+    import ctypes
+    from ctypes import wintypes as wt
+
+    class PRINTER_INFO_4W(ctypes.Structure):
+        _fields_ = [("pPrinterName", wt.LPWSTR),
+                    ("pServerName", wt.LPWSTR),
+                    ("Attributes", wt.DWORD)]
+
+    class _DMA(ctypes.Structure):
+        _fields_ = [("dmOrientation", wt.SHORT), ("dmPaperSize", wt.SHORT),
+                    ("dmPaperLength", wt.SHORT), ("dmPaperWidth", wt.SHORT),
+                    ("dmScale", wt.SHORT), ("dmCopies", wt.SHORT),
+                    ("dmDefaultSource", wt.SHORT), ("dmPrintQuality", wt.SHORT)]
+
+    class _DMB(ctypes.Structure):
+        _fields_ = [("dmPosition", wt.POINT),
+                    ("dmDisplayOrientation", wt.DWORD),
+                    ("dmDisplayFixedOutput", wt.DWORD)]
+
+    class _DMU(ctypes.Union):
+        _fields_ = [("a", _DMA), ("b", _DMB)]
+
+    class DEVMODEW(ctypes.Structure):
+        _fields_ = [
+            ("dmDeviceName", wt.WCHAR * 32),
+            ("dmSpecVersion", wt.WORD), ("dmDriverVersion", wt.WORD),
+            ("dmSize", wt.WORD), ("dmDriverExtra", wt.WORD),
+            ("dmFields", wt.DWORD), ("u", _DMU),
+            ("dmColor", wt.SHORT), ("dmDuplex", wt.SHORT),
+            ("dmYResolution", wt.SHORT), ("dmTTOption", wt.SHORT),
+            ("dmCollate", wt.SHORT), ("dmFormName", wt.WCHAR * 32),
+            ("dmLogPixels", wt.WORD), ("dmBitsPerPel", wt.DWORD),
+            ("dmPelsWidth", wt.DWORD), ("dmPelsHeight", wt.DWORD),
+            ("dmDisplayFlags", wt.DWORD), ("dmDisplayFrequency", wt.DWORD),
+            ("dmICMMethod", wt.DWORD), ("dmICMIntent", wt.DWORD),
+            ("dmMediaType", wt.DWORD), ("dmDitherType", wt.DWORD),
+            ("dmReserved1", wt.DWORD), ("dmReserved2", wt.DWORD),
+            ("dmPanningWidth", wt.DWORD), ("dmPanningHeight", wt.DWORD),
+        ]
+
+    class DOCINFOW(ctypes.Structure):
+        _fields_ = [("cbSize", ctypes.c_int), ("lpszDocName", wt.LPCWSTR),
+                    ("lpszOutput", wt.LPCWSTR), ("lpszDatatype", wt.LPCWSTR),
+                    ("fwType", wt.DWORD)]
+
+    class BITMAPINFOHEADER(ctypes.Structure):
+        _fields_ = [("biSize", wt.DWORD), ("biWidth", wt.LONG),
+                    ("biHeight", wt.LONG), ("biPlanes", wt.WORD),
+                    ("biBitCount", wt.WORD), ("biCompression", wt.DWORD),
+                    ("biSizeImage", wt.DWORD), ("biXPelsPerMeter", wt.LONG),
+                    ("biYPelsPerMeter", wt.LONG), ("biClrUsed", wt.DWORD),
+                    ("biClrImportant", wt.DWORD)]
+
+    class BITMAPINFO(ctypes.Structure):
+        _fields_ = [("bmiHeader", BITMAPINFOHEADER), ("bmiColors", wt.DWORD * 3)]
+
+    winspool = ctypes.WinDLL("winspool.drv", use_last_error=True)
+    gdi32 = ctypes.WinDLL("gdi32", use_last_error=True)
+
+    winspool.OpenPrinterW.argtypes = [wt.LPCWSTR, ctypes.POINTER(wt.HANDLE),
+                                      ctypes.c_void_p]
+    winspool.OpenPrinterW.restype = wt.BOOL
+    winspool.ClosePrinter.argtypes = [wt.HANDLE]
+    winspool.ClosePrinter.restype = wt.BOOL
+    winspool.DocumentPropertiesW.argtypes = [
+        wt.HWND, wt.HANDLE, wt.LPCWSTR, ctypes.POINTER(DEVMODEW),
+        ctypes.POINTER(DEVMODEW), wt.DWORD]
+    winspool.DocumentPropertiesW.restype = wt.LONG
+    winspool.EnumPrintersW.argtypes = [
+        wt.DWORD, wt.LPWSTR, wt.DWORD, ctypes.c_void_p, wt.DWORD,
+        ctypes.POINTER(wt.DWORD), ctypes.POINTER(wt.DWORD)]
+    winspool.EnumPrintersW.restype = wt.BOOL
+    winspool.GetDefaultPrinterW.argtypes = [wt.LPWSTR, ctypes.POINTER(wt.DWORD)]
+    winspool.GetDefaultPrinterW.restype = wt.BOOL
+    winspool.DeviceCapabilitiesW.argtypes = [
+        wt.LPCWSTR, wt.LPCWSTR, wt.WORD, ctypes.c_void_p,
+        ctypes.POINTER(DEVMODEW)]
+    winspool.DeviceCapabilitiesW.restype = ctypes.c_int
+
+    gdi32.CreateDCW.argtypes = [wt.LPCWSTR, wt.LPCWSTR, wt.LPCWSTR,
+                                ctypes.POINTER(DEVMODEW)]
+    gdi32.CreateDCW.restype = wt.HDC
+    gdi32.DeleteDC.argtypes = [wt.HDC]
+    gdi32.DeleteDC.restype = wt.BOOL
+    gdi32.GetDeviceCaps.argtypes = [wt.HDC, ctypes.c_int]
+    gdi32.GetDeviceCaps.restype = ctypes.c_int
+    gdi32.StartDocW.argtypes = [wt.HDC, ctypes.POINTER(DOCINFOW)]
+    gdi32.StartDocW.restype = ctypes.c_int
+    gdi32.StartPage.argtypes = [wt.HDC]
+    gdi32.StartPage.restype = ctypes.c_int
+    gdi32.EndPage.argtypes = [wt.HDC]
+    gdi32.EndPage.restype = ctypes.c_int
+    gdi32.EndDoc.argtypes = [wt.HDC]
+    gdi32.EndDoc.restype = ctypes.c_int
+    gdi32.AbortDoc.argtypes = [wt.HDC]
+    gdi32.AbortDoc.restype = ctypes.c_int
+    gdi32.SetMapMode.argtypes = [wt.HDC, ctypes.c_int]
+    gdi32.SetMapMode.restype = ctypes.c_int
+    gdi32.SetStretchBltMode.argtypes = [wt.HDC, ctypes.c_int]
+    gdi32.SetStretchBltMode.restype = ctypes.c_int
+    gdi32.SetBrushOrgEx.argtypes = [wt.HDC, ctypes.c_int, ctypes.c_int,
+                                    ctypes.c_void_p]
+    gdi32.SetBrushOrgEx.restype = wt.BOOL
+    gdi32.StretchDIBits.argtypes = [
+        wt.HDC, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+        ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+        ctypes.c_void_p, ctypes.POINTER(BITMAPINFO), wt.UINT, wt.DWORD]
+    gdi32.StretchDIBits.restype = ctypes.c_int
+
+    _WIN32_API.update({
+        "ctypes": ctypes, "wt": wt,
+        "PRINTER_INFO_4W": PRINTER_INFO_4W, "DEVMODEW": DEVMODEW,
+        "DOCINFOW": DOCINFOW, "BITMAPINFO": BITMAPINFO,
+        "BITMAPINFOHEADER": BITMAPINFOHEADER,
+        "OpenPrinterW": winspool.OpenPrinterW,
+        "ClosePrinter": winspool.ClosePrinter,
+        "DocumentPropertiesW": winspool.DocumentPropertiesW,
+        "EnumPrintersW": winspool.EnumPrintersW,
+        "GetDefaultPrinterW": winspool.GetDefaultPrinterW,
+        "DeviceCapabilitiesW": winspool.DeviceCapabilitiesW,
+        "CreateDCW": gdi32.CreateDCW, "DeleteDC": gdi32.DeleteDC,
+        "GetDeviceCaps": gdi32.GetDeviceCaps,
+        "StartDocW": gdi32.StartDocW, "StartPage": gdi32.StartPage,
+        "EndPage": gdi32.EndPage, "EndDoc": gdi32.EndDoc,
+        "AbortDoc": gdi32.AbortDoc, "SetMapMode": gdi32.SetMapMode,
+        "SetStretchBltMode": gdi32.SetStretchBltMode,
+        "SetBrushOrgEx": gdi32.SetBrushOrgEx,
+        "StretchDIBits": gdi32.StretchDIBits,
+    })
+    return _WIN32_API
+
+
+def list_printers():
+    """枚举本机打印机名称（Windows）；非 Windows 返回空列表。"""
+    if sys.platform != "win32":
+        return []
+    try:
+        api = _win32_api()
+        ctypes = api["ctypes"]
+        wt = api["wt"]
+        flags = 0x00000002 | 0x00000004     # LOCAL | CONNECTIONS
+        needed, returned = wt.DWORD(0), wt.DWORD(0)
+        api["EnumPrintersW"](flags, None, 4, None, 0,
+                             ctypes.byref(needed), ctypes.byref(returned))
+        if not needed.value:
+            return []
+        buf = ctypes.create_string_buffer(needed.value)
+        if not api["EnumPrintersW"](flags, None, 4, buf, needed.value,
+                                    ctypes.byref(needed),
+                                    ctypes.byref(returned)):
+            return []
+        arr = (api["PRINTER_INFO_4W"] * returned.value).from_buffer(buf)
+        names = []
+        for i in range(returned.value):
+            name = arr[i].pPrinterName
+            if name and name not in names:
+                names.append(name)
+        return names
+    except Exception:
+        return []
+
+
+def default_printer():
+    """系统默认打印机名称（Windows）；失败返回空字符串。"""
+    if sys.platform != "win32":
+        return ""
+    try:
+        api = _win32_api()
+        ctypes = api["ctypes"]
+        wt = api["wt"]
+        size = wt.DWORD(0)
+        api["GetDefaultPrinterW"](None, ctypes.byref(size))
+        if not size.value:
+            return ""
+        buf = ctypes.create_unicode_buffer(size.value)
+        if api["GetDefaultPrinterW"](buf, ctypes.byref(size)):
+            return buf.value
+    except Exception:
+        pass
+    return ""
+
+
+def printer_options(printer):
+    """枚举打印机的纸盘、纸张类型、双面/彩色能力（结果缓存）。"""
+    if sys.platform != "win32":
+        return {"bins": [], "media": [], "duplex": False, "color": False}
+    if printer in _PRINTER_OPTIONS:
+        return _PRINTER_OPTIONS[printer]
+    opts = {"bins": [], "media": [], "duplex": False, "color": False}
+    try:
+        api = _win32_api()
+        ctypes = api["ctypes"]
+        wt = api["wt"]
+        dcap = api["DeviceCapabilitiesW"]
+
+        n = dcap(printer, None, 6, None, None)      # DC_BINS
+        if n > 0:
+            bins = (ctypes.c_short * n)()
+            if dcap(printer, None, 6, ctypes.byref(bins), None) > 0:
+                raw = ctypes.create_string_buffer(24 * 2 * n)
+                dcap(printer, None, 12, raw, None)   # DC_BINNAMES
+                for i in range(n):
+                    name = raw.raw[24 * 2 * i:24 * 2 * (i + 1)] \
+                        .decode("utf-16-le").split("\x00")[0]
+                    if name:
+                        opts["bins"].append((name, int(bins[i])))
+
+        n = dcap(printer, None, 35, None, None)     # DC_MEDIATYPES
+        if n > 0:
+            ids = (wt.DWORD * n)()
+            if dcap(printer, None, 35, ctypes.byref(ids), None) > 0:
+                raw = ctypes.create_string_buffer(64 * 2 * n)
+                dcap(printer, None, 34, raw, None)   # DC_MEDIATYPENAMES
+                for i in range(n):
+                    name = raw.raw[64 * 2 * i:64 * 2 * (i + 1)] \
+                        .decode("utf-16-le").split("\x00")[0]
+                    if name:
+                        opts["media"].append((name, int(ids[i])))
+
+        opts["duplex"] = dcap(printer, None, 7, None, None) > 0
+        opts["color"] = dcap(printer, None, 32, None, None) > 0
+    except Exception:
+        pass
+    _PRINTER_OPTIONS[printer] = opts
+    return opts
+
+
+def _make_devmode(api, hprinter, printer, paper, landscape, dpi, settings=None):
+    """读取并修改打印机 DEVMODE：纸张、方向、分辨率、纸盘等。"""
+    ctypes = api["ctypes"]
+    dp = api["DocumentPropertiesW"]
+    need = dp(None, hprinter, printer, None, None, 0)
+    if need < 0:
+        raise OSError("无法读取打印机「%s」的配置" % printer)
+    buf = ctypes.create_string_buffer(need)
+    dm = ctypes.cast(buf, ctypes.POINTER(api["DEVMODEW"]))
+    if dp(None, hprinter, printer, dm, None, 0x00000002) < 0:   # DM_OUT_BUFFER
+        raise OSError("无法获取打印机「%s」的 DEVMODE" % printer)
+
+    d = dm.contents
+    d.dmFields |= 0x00000001 | 0x00000002 | 0x00000100   # 方向 | 纸张 | 份数
+    d.u.a.dmOrientation = 2 if landscape else 1          # LANDSCAPE / PORTRAIT
+    d.u.a.dmCopies = 1                                   # 份数由程序控制，保证顺序
+    paper_code = {"A4": 9, "A3": 8, "Letter": 1}.get(paper["id"])
+    if paper_code is None:
+        d.u.a.dmPaperSize = 256                          # DMPAPER_USER
+        d.u.a.dmPaperWidth = int(round(paper["w"] * 10))
+        d.u.a.dmPaperLength = int(round(paper["h"] * 10))
+        d.dmFields |= 0x00000004 | 0x00000008            # 自定义宽高（0.1mm）
+    else:
+        d.u.a.dmPaperSize = paper_code
+    d.u.a.dmPrintQuality = int(dpi)
+    d.dmYResolution = int(dpi)
+    d.dmFields |= 0x00000400 | 0x00002000                # 分辨率 X / Y
+
+    s = settings or {}
+    if s.get("bin"):
+        d.u.a.dmDefaultSource = int(s["bin"])
+        d.dmFields |= 0x00000200                         # DM_DEFAULTSOURCE
+    if s.get("media"):
+        d.dmMediaType = int(s["media"])
+        d.dmFields |= 0x02000000                         # DM_MEDIATYPE
+    if s.get("duplex"):
+        d.dmDuplex = int(s["duplex"])
+        d.dmFields |= 0x00001000                         # DM_DUPLEX
+    if s.get("color"):
+        d.dmColor = 2 if s["color"] == "color" else 1    # 2=彩色 1=黑白
+        d.dmFields |= 0x00000800                         # DM_COLOR
+
+    # 注意：这里不能再调用 DocumentProperties(DM_IN_BUFFER|DM_OUT_BUFFER)。
+    # 部分驱动（PCL6/PS3）会依据 DEVMODE 私有区把纸张、方向、分辨率重置回
+    # 驱动默认值；直接交给 CreateDC 才能让 1200 DPI 和 A3 纸张生效。
+    return dm
+
+
+def _blit_page(api, hdc, img, paper_w_mm, paper_h_mm,
+               dpi_x, dpi_y, off_x, off_y):
+    """把一页位图按 1:1 物理尺寸送到打印机。"""
+    ctypes = api["ctypes"]
+    if img.mode != "RGB":
+        img = img.convert("RGB")
+    w, h = img.size
+    raw = img.tobytes("raw", "BGR")
+    stride = w * 3
+    if stride % 4:                       # 24 位 DIB 行宽按 4 字节对齐
+        pad = b"\x00" * (4 - stride % 4)
+        raw = b"".join(raw[i:i + stride] + pad
+                       for i in range(0, len(raw), stride))
+
+    bmi = api["BITMAPINFO"]()
+    bmi.bmiHeader.biSize = ctypes.sizeof(api["BITMAPINFOHEADER"])
+    bmi.bmiHeader.biWidth = w
+    bmi.bmiHeader.biHeight = -h           # 负数 = 自上而下
+    bmi.bmiHeader.biPlanes = 1
+    bmi.bmiHeader.biBitCount = 24
+    bmi.bmiHeader.biCompression = 0       # BI_RGB
+
+    if api["StartPage"](hdc) <= 0:
+        raise OSError("无法开始打印页（错误码 %d）" % ctypes.get_last_error())
+    api["SetMapMode"](hdc, 1)             # MM_TEXT
+    api["SetStretchBltMode"](hdc, 4)      # HALFTONE，缩放质量更好
+    api["SetBrushOrgEx"](hdc, 0, 0, None)
+
+    dw = max(1, int(round(paper_w_mm * dpi_x / 25.4)))
+    dh = max(1, int(round(paper_h_mm * dpi_y / 25.4)))
+    # 打印 DC 原点在可打印区左上角，用物理偏移把整页对齐到纸张边缘
+    r = api["StretchDIBits"](
+        hdc, -off_x, -off_y, dw, dh, 0, 0, w, h,
+        ctypes.c_char_p(raw), ctypes.byref(bmi), 0, 0x00CC0020)
+    if r <= 0:
+        raise OSError("写入打印页失败（错误码 %d）" % ctypes.get_last_error())
+    if api["EndPage"](hdc) <= 0:
+        raise OSError("结束打印页失败（错误码 %d）" % ctypes.get_last_error())
+
+
+def print_job(items, opts, printer, dpi=600, copies=1, progress_cb=None,
+              output_path="", settings=None):
+    """不生成 PDF，直接按当前排版打印（Windows）。返回统计信息。"""
+    if sys.platform != "win32":
+        raise ValueError("直接打印目前仅支持 Windows")
+    dpi = int(dpi)
+    if dpi < 150 or dpi > 1200:
+        raise ValueError("打印分辨率需在 150–1200 DPI 之间")
+    copies = max(1, int(copies))
+    (layout_items, pages, paper_w, paper_h,
+     paper, warnings) = prepare_layout(items, opts, progress_cb)
+
+    api = _win32_api()
+    ctypes = api["ctypes"]
+    wt = api["wt"]
+    hprinter = wt.HANDLE()
+    if not api["OpenPrinterW"](printer, ctypes.byref(hprinter), None):
+        raise OSError("无法打开打印机「%s」（错误码 %d）"
+                      % (printer, ctypes.get_last_error()))
+    hdc = None
+    px_x = px_y = dpi
+    try:
+        devmode = _make_devmode(
+            api, hprinter, printer, paper,
+            opts["orientation"] == "landscape", dpi, settings)
+        hdc = api["CreateDCW"]("WINSPOOL", printer, None, devmode)
+        fallback = False
+        if not hdc:                       # 驱动拒绝自定义配置 → 退回默认设置
+            fallback = True
+            hdc = api["CreateDCW"]("WINSPOOL", printer, None, None)
+        if not hdc:
+            raise OSError("无法创建打印机 DC（%s，错误码 %d）"
+                          % (printer, ctypes.get_last_error()))
+        px_x = api["GetDeviceCaps"](hdc, 88) or dpi      # LOGPIXELSX
+        px_y = api["GetDeviceCaps"](hdc, 90) or dpi      # LOGPIXELSY
+        off_x = api["GetDeviceCaps"](hdc, 112) or 0      # PHYSICALOFFSETX
+        off_y = api["GetDeviceCaps"](hdc, 113) or 0      # PHYSICALOFFSETY
+        phys_w = api["GetDeviceCaps"](hdc, 110) or 0     # PHYSICALWIDTH
+        phys_h = api["GetDeviceCaps"](hdc, 111) or 0     # PHYSICALHEIGHT
+        res_w = api["GetDeviceCaps"](hdc, 8) or 0        # HORZRES
+        res_h = api["GetDeviceCaps"](hdc, 10) or 0       # VERTRES
+        hw_margin = max(0.0, max(
+            off_x * 25.4 / px_x, off_y * 25.4 / px_y,
+            (phys_w - off_x - res_w) * 25.4 / px_x,
+            (phys_h - off_y - res_h) * 25.4 / px_y))
+        want_w = paper_w * px_x / 25.4
+        want_h = paper_h * px_y / 25.4
+        paper_checked = phys_w > 0 and phys_h > 0
+        paper_ok = (not fallback and (
+            not paper_checked or
+            (abs(phys_w - want_w) <= max(30, want_w * 0.01) and
+             abs(phys_h - want_h) <= max(30, want_h * 0.01))))
+        dpi_ok = (not fallback and px_x >= dpi * 0.97
+                  and px_y >= dpi * 0.97)
+        # 纸张不匹配时提前终止，避免在错误尺寸的纸上浪费相纸
+        if paper_checked and not paper_ok:
+            hint = ("\n部分驱动不支持 A3+ 自定义尺寸，可改用 A3。"
+                    if paper["id"] == "A3+" else "")
+            raise ValueError(
+                "打印机「%s」当前纸张为 %.0f×%.0f mm，与所选 %s 不一致。\n"
+                "请在 Windows 打印机属性中把纸张设为相同尺寸后重试。%s"
+                % (printer, phys_w * 25.4 / px_x, phys_h * 25.4 / px_y,
+                   paper["name"], hint))
+
+        doc = api["DOCINFOW"]()
+        doc.cbSize = ctypes.sizeof(doc)
+        doc.lpszDocName = "PhotoNest 拼版打印"
+        doc.lpszOutput = output_path or None
+        if api["StartDocW"](hdc, ctypes.byref(doc)) <= 0:
+            raise OSError("无法启动打印任务（错误码 %d）"
+                          % ctypes.get_last_error())
+
+        total = len(pages) * copies
+        done = 0
+        render_dpi = _aligned_print_dpi(paper_w, dpi)
+        try:
+            for _c in range(copies):
+                for page in pages:
+                    if progress_cb:
+                        progress_cb("render", done, total,
+                                    "正在渲染第 %d / %d 张…" % (done + 1, total))
+                    img = render_page(page, paper_w, paper_h, render_dpi,
+                                      opts["fit"], marks_mode=opts["marks"])
+                    if progress_cb:
+                        progress_cb("print", done, total,
+                                    "正在打印第 %d / %d 张…" % (done + 1, total))
+                    _blit_page(api, hdc, img, paper_w, paper_h,
+                               px_x, px_y, off_x, off_y)
+                    img = None
+                    done += 1
+            if api["EndDoc"](hdc) <= 0:
+                raise OSError("提交打印任务失败（错误码 %d）"
+                              % ctypes.get_last_error())
+        except Exception:
+            try:
+                api["AbortDoc"](hdc)
+            except Exception:
+                pass
+            raise
+    finally:
+        if hdc:
+            api["DeleteDC"](hdc)
+        api["ClosePrinter"](hprinter)
+
+    if fallback:
+        warnings.append("打印机驱动拒绝了自定义打印设置，已按驱动默认配置打印")
+    if not paper_checked:
+        warnings.append("无法读取纸张尺寸，请确认打印机纸型为 %s" % paper["name"])
+    if not dpi_ok:
+        warnings.append("驱动实际分辨率为 %d×%d DPI（请求 %d DPI）"
+                        % (px_x, px_y, dpi))
+    if opts["marks"] != "none" and hw_margin > 0 \
+            and opts["margin"] < hw_margin + 4:
+        warnings.append(
+            "打印机不可打印边距约 %.1f mm，当前页边距 %g mm，靠边的裁切线"
+            "可能被裁掉（建议页边距 ≥ %.0f mm）"
+            % (hw_margin, opts["margin"], hw_margin + 4))
+
+    return {
+        "pages": len(pages), "paper": "%s %s" % (
+            paper["name"],
+            "横版" if opts["orientation"] == "landscape" else "竖版"),
+        "dpi": dpi, "dpi_actual": px_x, "printer": printer,
+        "photos": sum(max(1, int(it.copies)) for it in layout_items),
+        "copies": copies, "warnings": warnings,
+        "placements": sum(len(p) for p in pages),
+    }
 
 
 # ----------------------------------------------------------------------------
@@ -928,6 +1434,49 @@ def cli_main(args):
                 layout=args.layout, fit=args.fit, marks=args.marks,
                 color=args.color, profile=args.profile or "",
                 intent=args.intent, quality=args.quality)
+    if getattr(args, "do_print", False):
+        printer = args.printer or default_printer()
+        if not printer:
+            sys.exit("未找到打印机，请用 --printer 指定打印机名称")
+        settings = {}
+        popts = printer_options(printer)
+        if args.tray:
+            match = [bid for name, bid in popts["bins"]
+                     if args.tray == name or args.tray == str(bid)]
+            if not match:
+                sys.exit("打印机「%s」没有纸盘「%s」（可用：%s）" % (
+                    printer, args.tray,
+                    "、".join(n for n, _ in popts["bins"]) or "无"))
+            settings["bin"] = match[0]
+        if args.media:
+            match = [mid for name, mid in popts["media"]
+                     if args.media == name or args.media == str(mid)]
+            if not match:
+                sys.exit("打印机「%s」没有纸张类型「%s」（可用：%s）" % (
+                    printer, args.media,
+                    "、".join(n for n, _ in popts["media"]) or "无"))
+            settings["media"] = match[0]
+        if args.duplex:
+            settings["duplex"] = {"simplex": 1, "long": 2, "short": 3}[
+                args.duplex]
+        if args.mono:
+            settings["color"] = "mono"
+        try:
+            stats = print_job(
+                items, opts, printer, args.print_dpi,
+                max(1, args.print_copies),
+                progress_cb=lambda ph, c, t, m: print(m, end="\r"),
+                output_path=args.print_out, settings=settings)
+        except Exception as e:
+            sys.exit("打印失败：%s" % e)
+        print("\n已发送到打印机：%s" % printer)
+        print("页数 %d | 照片 %d 张 | %s | 请求 %d DPI（实际 %d DPI）"
+              % (stats["pages"], stats["photos"], stats["paper"],
+                 stats["dpi"], stats["dpi_actual"]))
+        for w in stats["warnings"]:
+            print("警告: %s" % w)
+        return
+
     out, stats = run_export(items, opts,
                             progress_cb=lambda ph, c, t, m: print(m, end="\r"))
     print("\n完成：%s" % out)
@@ -937,7 +1486,7 @@ def cli_main(args):
     for w in stats["warnings"]:
         print("警告: %s" % w)
     if args.open:
-        subprocess.Popen(["xdg-open", out])
+        open_path(out)
 
 
 # ----------------------------------------------------------------------------
@@ -954,6 +1503,12 @@ def pil_to_photo(img):
 
 def gui_main(smoke_dir=None):
     global tk
+    if sys.platform == "win32":
+        try:
+            import ctypes
+            ctypes.windll.shcore.SetProcessDpiAwareness(1)
+        except Exception:
+            pass
     import tkinter as tk
     from tkinter import ttk, filedialog, messagebox
 
@@ -991,8 +1546,13 @@ def gui_main(smoke_dir=None):
         def __init__(self, root):
             self.root = root
             root.title(APP_TITLE)
-            root.geometry("1280x860")
-            root.minsize(1080, 680)
+            # 按屏幕可用区域自适应，避免小屏幕（1280×720）下窗口超出屏幕
+            sw, sh = root.winfo_screenwidth(), root.winfo_screenheight()
+            win_w, win_h = min(1280, sw - 40), min(860, sh - 100)
+            root.geometry("%dx%d+%d+%d" % (
+                win_w, win_h, max(0, (sw - win_w) // 2), max(0, (sh - win_h) // 2)))
+            root.minsize(min(1080, win_w), min(680, win_h))
+            self._screen_h = sh
 
             self.items = []
             self.item_keys = {}
@@ -1003,6 +1563,8 @@ def gui_main(smoke_dir=None):
             self.preview_page_no = 0
             self.preview_img = None
             self.exporting = False
+            self._print_printer = ""
+            self._print_dpi = 600
             self.profiles = find_icc_profiles()
             self.status_var = tk.StringVar(value="就绪。请先添加照片。")
 
@@ -1066,7 +1628,8 @@ def gui_main(smoke_dir=None):
             ttk.Button(nav, text="▶", width=3,
                        command=lambda: self.nav_page(1)).pack(side="left")
             ttk.Label(nav, text="（改动设置后点「刷新预览」）").pack(side="left", padx=8)
-            self.canvas = tk.Canvas(f_prev, bg="#888", height=300)
+            self.canvas = tk.Canvas(f_prev, bg="#888",
+                                    height=max(160, min(300, self._screen_h // 4)))
             self.canvas.pack(fill="x", pady=(4, 0))
 
             self.menu = tk.Menu(self.tree, tearoff=0)
@@ -1086,9 +1649,10 @@ def gui_main(smoke_dir=None):
             self.menu.add_command(label="移除选中", command=self.remove_selected)
 
             # ---- 右侧：设置面板（内容多时可滚动）----
-            sf = ScrollFrame(main, width=470)
+            sf = ScrollFrame(main, width=545)
             sf.pack(side="left", fill="y")
             right = sf.inner
+            self.sf = sf
 
             f_paper = ttk.Labelframe(right, text="纸张与间距", padding=6)
             f_paper.pack(fill="x")
@@ -1141,7 +1705,7 @@ def gui_main(smoke_dir=None):
             ttk.Label(rowm, text="精度DPI").pack(side="left", padx=(10, 0))
             self.dpi_var = tk.StringVar(value="300")
             ttk.Combobox(rowm, textvariable=self.dpi_var, state="readonly",
-                         width=5, values=["150", "254", "300", "600"]
+                         width=6, values=["150", "254", "300", "600", "900", "1200"]
                          ).pack(side="left", padx=4)
 
             f_color = ttk.Labelframe(right, text="色彩管理", padding=6)
@@ -1185,9 +1749,12 @@ def gui_main(smoke_dir=None):
             self.export_btn = ttk.Button(prow, text="导出 PDF",
                                          command=self.do_export)
             self.export_btn.pack(side="left")
+            self.print_btn = ttk.Button(prow, text="打印…",
+                                        command=self.do_print)
+            self.print_btn.pack(side="left", padx=6)
             self.preview_btn = ttk.Button(prow, text="刷新预览",
                                           command=self.render_preview)
-            self.preview_btn.pack(side="left", padx=6)
+            self.preview_btn.pack(side="left")
             self.progress = ttk.Progressbar(f_out, mode="determinate")
             self.progress.pack(fill="x", pady=(6, 0))
 
@@ -1218,6 +1785,8 @@ def gui_main(smoke_dir=None):
                                                      INTENT_NAMES[1]))
                 self.bpc_var.set(cfg.get("bpc", True))
                 self.quality_var.set(str(cfg.get("quality", 92)))
+                self._print_printer = cfg.get("print_printer", "")
+                self._print_dpi = int(cfg.get("print_dpi", 600))
                 prof = cfg.get("profile")
                 if prof:
                     labels = [p[0] for p in self.profiles]
@@ -1237,6 +1806,8 @@ def gui_main(smoke_dir=None):
                 "intent": self._intent_rev.get(self.intent_var.get(), 1),
                 "bpc": self.bpc_var.get(), "quality": self.quality_var.get(),
                 "profile": self.profile_var.get(),
+                "print_printer": self._print_printer,
+                "print_dpi": self._print_dpi,
             }
             try:
                 os.makedirs(os.path.dirname(CONFIG_PATH), exist_ok=True)
@@ -1495,7 +2066,7 @@ def gui_main(smoke_dir=None):
                 self.canvas.update_idletasks()
                 cw = max(self.canvas.winfo_width(), 300)
                 self.canvas.create_text(cw // 2, 110, text="添加照片后自动预览",
-                                        fill="#eee", font=("sans", 12))
+                                        fill="#eee", font=UI_FONT)
                 self.page_var.set("— / —")
                 return
             n = len(pages)
@@ -1530,6 +2101,237 @@ def gui_main(smoke_dir=None):
                 self.preview_page_no = max(0, min(n - 1, self.preview_page_no + delta))
                 self.render_preview()
 
+        # ---------------- 打印 ----------------
+        def _set_busy(self, busy):
+            state = "disabled" if busy else "normal"
+            for btn in (self.export_btn, self.print_btn):
+                btn.config(state=state)
+
+        def do_print(self):
+            if self.exporting:
+                return
+            if not self.items:
+                messagebox.showinfo(APP_TITLE, "请先添加照片")
+                return
+            if sys.platform != "win32":
+                messagebox.showerror(APP_TITLE, "直接打印目前仅支持 Windows 系统")
+                return
+            printers = list_printers()
+            if not printers:
+                messagebox.showerror(APP_TITLE,
+                                     "未找到打印机，请先在系统中添加打印机")
+                return
+            opts, _pw, _ph = self._current_opts(out_path="")
+            try:
+                pages = self._layout_now()[0]
+                page_count = len(pages) if pages else 0
+            except Exception:
+                page_count = 0
+
+            win = tk.Toplevel(self.root)
+            win.title("打印设置")
+            win.transient(self.root)
+            win.resizable(False, False)
+            body = ttk.Frame(win, padding=12)
+            body.pack(fill="both", expand=True)
+
+            def add_row(label):
+                row = ttk.Frame(body)
+                row.pack(fill="x", pady=3)
+                ttk.Label(row, text=label, width=10).pack(side="left")
+                return row
+
+            row = add_row("打印机")
+            pv = tk.StringVar()
+            last = self._print_printer
+            pv.set(last if last in printers else (default_printer() or printers[0]))
+            printer_cb = ttk.Combobox(row, textvariable=pv, values=printers,
+                                      state="readonly")
+            printer_cb.pack(side="left", fill="x", expand=True)
+
+            row_bin = add_row("纸盘")
+            bin_var = tk.StringVar(value="驱动默认")
+            bin_cb = ttk.Combobox(row_bin, textvariable=bin_var,
+                                  state="readonly")
+            bin_cb.pack(side="left", fill="x", expand=True)
+
+            row_med = add_row("纸张类型")
+            media_var = tk.StringVar(value="驱动默认")
+            media_cb = ttk.Combobox(row_med, textvariable=media_var,
+                                    state="readonly")
+            media_cb.pack(side="left", fill="x", expand=True)
+
+            row2 = add_row("分辨率")
+            try:
+                _cur = int(self.dpi_var.get())
+            except ValueError:
+                _cur = 0
+            _pdpi = _cur if _cur in (300, 600, 900, 1200) else self._print_dpi
+            dv = tk.StringVar(value=str(_pdpi))
+            ttk.Combobox(row2, textvariable=dv,
+                         values=["300", "600", "900", "1200"],
+                         state="readonly", width=7).pack(side="left")
+            ttk.Label(row2, text="DPI").pack(side="left", padx=(4, 20))
+            ttk.Label(row2, text="份数").pack(side="left")
+            copies_var = tk.StringVar(value="1")
+            ttk.Spinbox(row2, from_=1, to=99, width=5,
+                        textvariable=copies_var).pack(side="left", padx=4)
+
+            row3 = add_row("双面")
+            duplex_var = tk.StringVar(value="单面")
+            duplex_cb = ttk.Combobox(row3, textvariable=duplex_var,
+                                     state="readonly", width=16)
+            duplex_cb.pack(side="left")
+            ttk.Label(row3, text="颜色").pack(side="left", padx=(20, 4))
+            color_var = tk.StringVar(value="彩色")
+            color_cb = ttk.Combobox(row3, textvariable=color_var,
+                                    state="readonly", width=8)
+            color_cb.pack(side="left")
+
+            def refresh_options(_e=None):
+                o = printer_options(pv.get())
+                bin_cb["values"] = ["驱动默认"] + [n for n, _i in o["bins"]]
+                if bin_var.get() not in bin_cb["values"]:
+                    bin_var.set("驱动默认")
+                bin_cb.configure(state="readonly" if o["bins"] else "disabled")
+
+                media_names = [n for n, _i in o["media"]]
+                media_cb["values"] = ["驱动默认"] + media_names
+                if media_var.get() not in media_cb["values"]:
+                    media_var.set("驱动默认")
+                media_cb.configure(
+                    state="readonly" if media_names else "disabled")
+
+                dup_values = (["单面", "双面：长边翻转", "双面：短边翻转"]
+                              if o["duplex"] else ["单面"])
+                duplex_cb["values"] = dup_values
+                if duplex_var.get() not in dup_values:
+                    duplex_var.set("单面")
+                duplex_cb.configure(
+                    state="readonly" if o["duplex"] else "disabled")
+
+                color_values = ["彩色", "黑白"] if o["color"] else ["黑白"]
+                color_cb["values"] = color_values
+                if color_var.get() not in color_values:
+                    color_var.set(color_values[0])
+                color_cb.configure(
+                    state="readonly" if o["color"] else "disabled")
+
+            printer_cb.bind("<<ComboboxSelected>>", refresh_options)
+            refresh_options()
+
+            info = ("按当前排版设置直接打印，共 %d 页；纸张与方向由主界面决定。\n"
+                    "打印会按上方分辨率重新渲染整页，不受导出 DPI 限制。\n"
+                    "请确认打印机中装入 %s 纸张；裁切线靠近纸边时可能落在"
+                    "不可打印区，建议页边距 ≥ 8mm。\n"
+                    "1200 DPI 渲染较慢，A3 单页约占用 0.8 GB 内存。"
+                    % (page_count, opts["paper"]))
+            ttk.Label(body, text=info, foreground="#555",
+                      justify="left").pack(fill="x", pady=(8, 10))
+
+            btns = ttk.Frame(body); btns.pack(fill="x")
+            ttk.Button(btns, text="取消",
+                       command=win.destroy).pack(side="right")
+
+            def start():
+                try:
+                    copies = max(1, int(copies_var.get()))
+                except ValueError:
+                    copies = 1
+                try:
+                    pdpi = int(dv.get())
+                except ValueError:
+                    pdpi = 600
+                printer = pv.get()
+                if not printer:
+                    messagebox.showwarning(APP_TITLE, "请选择打印机", parent=win)
+                    return
+                self._print_printer = printer
+                self._print_dpi = pdpi
+                o = printer_options(printer)
+                settings = {}
+                bin_map = {n: i for n, i in o["bins"]}
+                if bin_var.get() in bin_map:
+                    settings["bin"] = bin_map[bin_var.get()]
+                media_map = {n: i for n, i in o["media"]}
+                if media_var.get() in media_map:
+                    settings["media"] = media_map[media_var.get()]
+                dup_map = {"单面": 1, "双面：长边翻转": 2,
+                           "双面：短边翻转": 3}
+                settings["duplex"] = dup_map.get(duplex_var.get(), 1)
+                settings["color"] = ("color" if color_var.get() == "彩色"
+                                     else "mono")
+                win.destroy()
+                self._start_print(opts, printer, pdpi, copies, settings)
+
+            ttk.Button(btns, text="打印", command=start).pack(side="right", padx=6)
+            win.bind("<Return>", lambda _e: start())
+            win.bind("<Escape>", lambda _e: win.destroy())
+            win.update_idletasks()
+            x = self.root.winfo_rootx() + \
+                (self.root.winfo_width() - win.winfo_width()) // 2
+            y = self.root.winfo_rooty() + \
+                (self.root.winfo_height() - win.winfo_height()) // 3
+            win.geometry("+%d+%d" % (max(0, x), max(0, y)))
+            win.grab_set()
+            win.focus_set()
+
+        def _start_print(self, opts, printer, print_dpi, copies, settings=None):
+            if self.exporting:
+                return
+            self.exporting = True
+            self._set_busy(True)
+            self.progress.config(maximum=1, value=0)
+            q = queue.Queue()
+
+            def work():
+                try:
+                    stats = print_job(
+                        self.items, opts, printer, print_dpi, copies,
+                        progress_cb=lambda ph, c, t, m: q.put((ph, c, t, m)),
+                        settings=settings)
+                    q.put(("done", 0, 0, printer, stats))
+                except Exception as e:
+                    q.put(("error", 0, 0, str(e), traceback.format_exc()))
+
+            threading.Thread(target=work, daemon=True).start()
+
+            def poll():
+                try:
+                    msg = q.get_nowait()
+                except queue.Empty:
+                    self.root.after(100, poll)
+                    return
+                if msg[0] == "done":
+                    self.progress.config(value=1)
+                    self.exporting = False
+                    self._set_busy(False)
+                    stats = msg[4]
+                    txt = ("已发送到打印机：%s\n\n页数：%d · 份数：%d\n"
+                           "照片：%d 张\n纸张：%s\n"
+                           "分辨率：%d DPI（驱动实际 %d DPI）"
+                           % (stats["printer"], stats["pages"], stats["copies"],
+                              stats["photos"], stats["paper"],
+                              stats["dpi"], stats["dpi_actual"]))
+                    if stats["warnings"]:
+                        txt += "\n\n警告：\n· " + \
+                               "\n· ".join(stats["warnings"][:8])
+                    self.status_var.set("已发送打印任务：%s" % stats["printer"])
+                    messagebox.showinfo("打印", txt)
+                elif msg[0] == "error":
+                    self.exporting = False
+                    self._set_busy(False)
+                    messagebox.showerror("打印失败",
+                                         "%s\n\n详细：%s" % (msg[3], msg[4][-600:]))
+                else:
+                    phase, cur, total, text = msg
+                    if total:
+                        self.progress.config(maximum=total, value=cur)
+                    self.status_var.set(text)
+                    self.root.after(100, poll)
+
+            poll()
+
         # ---------------- 导出 ----------------
         def do_export(self):
             if self.exporting:
@@ -1549,7 +2351,7 @@ def gui_main(smoke_dir=None):
                 return
             opts["out_path"] = out
             self.exporting = True
-            self.export_btn.config(state="disabled")
+            self._set_busy(True)
             self.progress.config(maximum=1, value=0)
             q = queue.Queue()
 
@@ -1574,7 +2376,7 @@ def gui_main(smoke_dir=None):
                 if msg[0] == "done":
                     self.progress.config(value=1)
                     self.exporting = False
-                    self.export_btn.config(state="normal")
+                    self._set_busy(False)
                     out_path, stats = msg[3], msg[4]
                     txt = ("导出成功！\n\n%s\n\n页数：%d\n照片：%d 张\n"
                            "纸张：%s · %d DPI\n色彩：%s"
@@ -1586,15 +2388,10 @@ def gui_main(smoke_dir=None):
                     self.status_var.set("已导出 %s" % out_path)
                     messagebox.showinfo("导出成功", txt)
                     if self.open_var.get():
-                        try:
-                            subprocess.Popen(["xdg-open", out_path],
-                                             stdout=subprocess.DEVNULL,
-                                             stderr=subprocess.DEVNULL)
-                        except Exception:
-                            pass
+                        open_path(out_path)
                 elif msg[0] == "error":
                     self.exporting = False
-                    self.export_btn.config(state="normal")
+                    self._set_busy(False)
                     messagebox.showerror("导出失败",
                                          "%s\n\n详细：%s" % (msg[3], msg[4][-600:]))
                 else:
@@ -1611,10 +2408,23 @@ def gui_main(smoke_dir=None):
             self.root.destroy()
 
     root = tk.Tk()
+    try:
+        _icon = os.path.join(_bundle_dir(), "assets", "app.ico")
+        if sys.platform == "win32" and os.path.exists(_icon):
+            root.iconbitmap(default=_icon)
+    except Exception:
+        pass
     app = App(root)
     if smoke_dir:
         # 自检模式：载入照片→刷新预览→截屏→退出（不进入主循环）
         import time as _time
+        root.deiconify()
+        root.lift()
+        try:
+            root.attributes("-topmost", True)
+        except Exception:
+            pass
+        root.focus_force()
         paths = []
         for dp, _dn, fns in os.walk(smoke_dir):
             paths.extend(os.path.join(dp, f) for f in sorted(fns)
@@ -1629,13 +2439,64 @@ def gui_main(smoke_dir=None):
             root.update_idletasks()
             root.update()
             _time.sleep(0.05)
+        shot = os.path.join(os.getcwd(), "gui_smoke.png")
+
+        def _max_right(w, ox=0):
+            ox += w.winfo_x()
+            r = ox + w.winfo_width()
+            for c in w.winfo_children():
+                r = max(r, _max_right(c, ox))
+            return r
+
+        print("GUI 自检：窗口 %dx%d，设置面板内容 %d/%d px，预览 %s 页" % (
+            root.winfo_width(), root.winfo_height(),
+            _max_right(app.sf.inner), app.sf.canvas.winfo_width(),
+            len(app.preview_pages) if app.preview_pages else 0))
+        if os.environ.get("PHOTONEST_SMOKE_PRINT"):
+            app.do_print()
+            for _ in range(20):
+                root.update_idletasks()
+                root.update()
+                _time.sleep(0.05)
+            dialogs = [w for w in root.winfo_children()
+                       if isinstance(w, tk.Toplevel)]
+            if dialogs:
+                dlg = dialogs[0]
+                print("打印对话框：%s，%dx%d px，内容宽 %d，需求 %dx%d" % (
+                    dlg.title(), dlg.winfo_width(), dlg.winfo_height(),
+                    _max_right(dlg), dlg.winfo_reqwidth(), dlg.winfo_reqheight()))
+                combos = []
+
+                def _walk(w):
+                    for c in w.winfo_children():
+                        if isinstance(c, ttk.Combobox):
+                            combos.append(c)
+                        _walk(c)
+
+                _walk(dlg)
+                print("打印设置项：%s" % [len(c["values"]) for c in combos])
+                dlg.grab_release()
+                dlg.destroy()
+            else:
+                print("打印对话框：未打开")
+            root.destroy()
+            return
         try:
-            subprocess.run(["import", "-window", "root", "/tmp/gui_smoke.png"],
-                           timeout=15)
+            root.lift()
+            root.update_idletasks()
+            root.update()
+            if sys.platform == "win32":
+                from PIL import ImageGrab
+                x, y = root.winfo_rootx(), root.winfo_rooty()
+                w, h = root.winfo_width(), root.winfo_height()
+                ImageGrab.grab(bbox=(x, y, x + w, y + h)).save(shot)
+            else:
+                shot = "/tmp/gui_smoke.png"
+                subprocess.run(["import", "-window", "root", shot], timeout=15)
         except Exception:
             pass
         root.destroy()
-        print("GUI 自检完成，截图见 /tmp/gui_smoke.png")
+        print("GUI 自检完成，截图见 %s" % shot)
         return
     root.mainloop()
 
@@ -1661,7 +2522,8 @@ def main():
     parser.add_argument("--margin", type=float, default=5)
     parser.add_argument("--gap", type=float, default=3)
     parser.add_argument("--bleed", type=float, default=0)
-    parser.add_argument("--dpi", type=int, default=300)
+    parser.add_argument("--dpi", type=int, default=300,
+                        help="PDF 导出分辨率（72–1200）")
     parser.add_argument("--marks", default="corner",
                         choices=["none", "corner", "frame"])
     parser.add_argument("--color", default="rgb", choices=["rgb", "cmyk"])
@@ -1669,10 +2531,32 @@ def main():
     parser.add_argument("--intent", type=int, default=1, choices=[0, 1, 2, 3])
     parser.add_argument("--quality", type=int, default=92)
     parser.add_argument("--open", action="store_true", help="完成后打开")
+    parser.add_argument("--print", dest="do_print", action="store_true",
+                        help="直接打印（Windows，配合 --cli 使用）")
+    parser.add_argument("--printer", default="",
+                        help="打印机名称（默认系统默认打印机）")
+    parser.add_argument("--print-dpi", type=int, default=600,
+                        choices=[300, 600, 900, 1200],
+                        help="打印分辨率 DPI（最高 1200）")
+    parser.add_argument("--print-copies", type=int, default=1,
+                        help="打印份数")
+    parser.add_argument("--print-out", default="",
+                        help="输出到文件（虚拟打印机，如 Microsoft Print to PDF）")
+    parser.add_argument("--tray", default="",
+                        help="纸盘名称或编号（如 纸盘2 / 3）")
+    parser.add_argument("--media", default="",
+                        help="纸张类型名称或编号（如 光面纸 / 273）")
+    parser.add_argument("--duplex", default="",
+                        choices=["", "simplex", "long", "short"],
+                        help="双面打印：simplex 单面 / long 长边 / short 短边")
+    parser.add_argument("--mono", action="store_true", help="黑白打印")
     parser.add_argument("--selftest", action="store_true", help="运行自检")
     parser.add_argument("--smoke", metavar="目录", default=None,
                         help="GUI 自检：载入该目录照片并截屏后退出")
     args = parser.parse_args()
+
+    if not 72 <= args.dpi <= 1200:
+        sys.exit("--dpi 需在 72–1200 之间")
 
     if args.selftest:
         selftest("selftest_output")
